@@ -1,199 +1,122 @@
 """
-Configuration, loaded explicitly.
+SnipesBot configuration.
 
-Nothing here runs at import time: `load_config()` reads the environment (and
-a `.env` file if present) when a process starts. That is what lets the web
-app start without SLACK_APP_TOKEN (only the bot needs it) and lets tests
-build a `Config` without touching the environment.
+Everything here is either a secret loaded from the environment (see
+.env.example) or a tunable constant. Nothing in this file talks to Slack
+or touches disk -- it's safe to import from anywhere (bot code, scripts,
+the webapp) without side effects.
 """
-from __future__ import annotations
-
 import os
-from dataclasses import dataclass, field, replace
-from datetime import date, timezone, tzinfo
-from pathlib import Path
-from typing import Mapping, Optional
-from zoneinfo import ZoneInfo
+from dotenv import load_dotenv
 
+load_dotenv()
 
-class ConfigError(RuntimeError):
-    pass
+# --- Slack ---
+SLACK_BOT_TOKEN = os.environ["SLACK_BOT_TOKEN"]          # xoxb-...
+SLACK_APP_TOKEN = os.environ["SLACK_APP_TOKEN"]          # xapp-...
+SNIPES_CHANNEL_ID = os.environ["SNIPES_CHANNEL_ID"]      # channel ID of #snipes (not the name)
+ZEKE_USER_ID = os.environ["ZEKE_USER_ID"]                # Zeke's Slack user ID
 
+# Who gets DM'd unidentified photos when /reviewmode is on. Defaults to Zeke.
+# (Using `or` rather than get()'s default arg: an empty REVIEWER_USER_ID= line
+# in .env still counts as "set" to os.environ, so get()'s default wouldn't
+# kick in -- `or` correctly falls back on any falsy/blank value too.)
+REVIEWER_USER_ID = os.environ.get("REVIEWER_USER_ID") or ZEKE_USER_ID
 
-def system_zone() -> tzinfo:
-    """Best effort at the server's IANA zone: $TZ, /etc/localtime, /etc/timezone, else UTC."""
-    candidates = []
-    if os.environ.get("TZ"):
-        candidates.append(os.environ["TZ"].lstrip(":"))
-    try:
-        link = os.path.realpath("/etc/localtime")
-        if "zoneinfo/" in link:
-            candidates.append(link.split("zoneinfo/", 1)[1])
-    except OSError:
-        pass
-    try:
-        candidates.append(Path("/etc/timezone").read_text().strip())
-    except OSError:
-        pass
-    for name in candidates:
-        try:
-            return ZoneInfo(name)
-        except Exception:  # noqa: BLE001 - unknown/invalid zone name
-            continue
-    return timezone.utc
+# --- Live log webapp (web/) ---
+WEBAPP_HOST = os.environ.get("WEBAPP_HOST", "0.0.0.0")
+WEBAPP_PORT = int(os.environ.get("WEBAPP_PORT", "8420"))
 
+# --- Detection rules ---
+# Matched case-insensitively as substrings of the photo's caption.
+SNOPE_KEYWORDS = {"snope", "snoped", "snopes", "snoping"}
+SNIPE_KEYWORDS = {"snipe", "sniped", "snipes", "sniping"}
+STAR_EMOJI = "star"           # reaction name (no colons) marking a snipe "notable"
+NOTABLE_MIN_OTHER_STARS = 3   # notable if Zeke stars it OR >= this many *other* distinct users star it
 
-@dataclass(frozen=True)
-class Emojis:
-    """Reaction names (no colons) the bot owns, one per classification."""
-    snipe: str = "large_green_circle"
-    snope: str = "large_purple_circle"
-    unidentified: str = "question"
-    likely_snipe: str = "large_orange_circle"
-    not_a_snipe: str = "black_circle"
-    incorrect_snipe: str = "red_circle"
-    special: str = "fingerprint"
-    star: str = "star"
-    # Reactions older versions of the bot used; still cleaned up when the
-    # bot's own copy is found, never added.
-    legacy: tuple = ("thumbsup",)
+# --- Reactions for the classification states ---
+# These are the only classification reactions SnipesBot owns.
+SNIPE_EMOJI = "large_green_circle"          # confirmed snipe
+SNOPE_EMOJI = "large_purple_circle"         # joke / fake snipe
+UNIDENTIFIED_EMOJI = "question"             # needs human identification
+LIKELY_SNIPE_EMOJI = "large_orange_circle"  # likely snipe, not confirmed
+NOT_A_SNIPE_EMOJI = "black_circle"          # NAS; human-resolved, excluded from scoring
+INCORRECT_SNIPE_EMOJI = "red_circle"        # Zeke-only correction of a confirmed snipe
+SPECIAL_EMOJI = "fingerprint"                # too-niche-for-code manual entries (see the Special tab)
 
+# No longer applied automatically -- analysis/stats.py's leaderboard() now
+# scores purely as Snipes - Sniped + a manual Adjustment (see
+# ADJUSTMENTS_JSON above). Kept here only in case something still wants to
+# reference "what an incorrect snipe used to cost" for display purposes.
+INCORRECT_SNIPE_PENALTY = -1
 
-@dataclass(frozen=True)
-class Config:
-    # --- Slack ---
-    bot_token: str
-    channel_id: str
-    zeke_user_id: str
-    app_token: Optional[str] = None
-    reviewer_user_id: str = ""
-    test_channel_id: str = ""          # where /test posts; defaults to channel_id
+# --- Review queue (bot/review.py) ---
+# How many messages before/after an unidentified photo to log as a hint for
+# whoever reviews it. Purely informational -- never affects classification.
+CONTEXT_WINDOW = 2
+# How long to keep collecting "after" context before finalizing/notifying,
+# unless CONTEXT_WINDOW messages arrive sooner (in which case it's immediate).
+CONTEXT_CAPTURE_DELAY_SECONDS = int(os.environ.get("CONTEXT_CAPTURE_DELAY_SECONDS", "90"))
 
-    # --- Storage ---
-    data_dir: Path = Path("data")
+# --- Local storage paths ---
+DATA_DIR = os.environ.get("SNIPESBOT_DATA_DIR", "data")
+PHOTOS_DIR = os.path.join(DATA_DIR, "photos")
 
-    # --- Webapp ---
-    webapp_host: str = "127.0.0.1"
-    webapp_port: int = 8420
-    webapp_password: str = ""
+# --- Permanent local archive (storage/archive_store.py, bot/archiver.py) ---
+# Slack's free tier only keeps messages and files for this many days before
+# they become permanently inaccessible via the API. Everything the archiver
+# does exists to make sure nothing SnipesBot cares about is still depending
+# on Slack still having it once that window closes.
+SLACK_MESSAGE_RETENTION_DAYS = int(os.environ.get("SLACK_MESSAGE_RETENTION_DAYS", "90"))
+ARCHIVE_DIR = os.path.join(DATA_DIR, "archive")
+ARCHIVE_MESSAGES_JSON = os.path.join(ARCHIVE_DIR, "messages.json")
+ARCHIVE_FILES_DIR = os.path.join(ARCHIVE_DIR, "files")
+ARCHIVE_FILE_INDEX_JSON = os.path.join(ARCHIVE_DIR, "files_index.json")
+SNIPES_JSON = os.path.join(DATA_DIR, "snipes.json")
+DNS_JSON = os.path.join(DATA_DIR, "do_not_snipe.json")
+DNS_WARNINGS_JSON = os.path.join(DATA_DIR, "dns_warnings.json")
+SETTINGS_JSON = os.path.join(DATA_DIR, "settings.json")
 
-    # --- Detection ---
-    snipe_keywords: tuple = ("snipe", "sniped", "snipes", "sniping")
-    snope_keywords: tuple = ("snope", "snoped", "snopes", "snoping")
-    emojis: Emojis = field(default_factory=Emojis)
-    notable_min_other_stars: int = 3
+# Manual, per-person score adjustments (see storage/json_store.py and
+# analysis/stats.py's leaderboard()). Fully manual, can be fractional or
+# negative -- this is now the ONLY thing that nudges a score by hand;
+# there's no more automatic incorrect_snipe penalty baked into scoring.
+ADJUSTMENTS_JSON = os.path.join(DATA_DIR, "adjustments.json")
 
-    # --- Review queue ---
-    context_window: int = 2
-    review_notify_delay_seconds: int = 90
-    review_notify_max_age_seconds: int = 3600
+# Manual sniper->victim count corrections/additions, layered on top of the
+# bot's own "coded" matrix to produce the "true" matrix scoring is actually
+# based on (see analysis/stats.py's true_matrix()). Kept entirely separate
+# from snipes.json so that re-running recount/backfill (which only ever
+# touches the coded side) can never wipe out a manual entry.
+MANUAL_MATRIX_JSON = os.path.join(DATA_DIR, "manual_matrix.json")
 
-    # --- Archive / sync ---
-    season_start: date = date(2026, 8, 15)
-    retention_days: int = 90
-    catchup_interval_seconds: int = 6 * 3600
-    connectivity_interval_seconds: int = 30
-    purge_files_on_delete: bool = True
+# The "true log" (.xlsx, replaces the old Google Sheets integration)
+XLSX_PATH = os.environ.get("XLSX_PATH") or os.path.join(DATA_DIR, "snipes_log.xlsx")
 
-    timezone_name: str = ""
+# Slack user ID -> display name cache (storage/user_names.py). Only the bot
+# process ever calls Slack's users.info; the webapp and analysis just read
+# this file, same as they already read the .xlsx/.json without a Slack token.
+USER_NAMES_JSON = os.path.join(DATA_DIR, "user_names.json")
 
-    # ------------------------------------------------------------------
-    @property
-    def db_path(self) -> Path:
-        return self.data_dir / "snipesbot.db"
+# --- Automatic catch-up (bot/catchup.py) ---
+# Replaces having to remember to run scripts/backfill.py by hand: the live
+# bot re-scans #snipes on a timer and folds in anything it doesn't already
+# have. The very first pass ever run (no watermark saved yet) starts from
+# here -- every pass after that starts from the end of the previous pass
+# instead, so routine catch-up doesn't re-fetch the whole season's history
+# every time.
+SEASON_START_DATE = os.environ.get("SEASON_START_DATE", "2026-08-15")
+CATCHUP_INTERVAL_SECONDS = int(os.environ.get("CATCHUP_INTERVAL_SECONDS", str(6 * 60 * 60)))  # every 6 hours
 
-    @property
-    def archive_files_dir(self) -> Path:
-        return self.data_dir / "archive" / "files"
+# How often the background loop checks whether Slack is actually reachable
+# (a cheap auth.test call). On regaining connectivity after an outage, an
+# immediate catch-up pass runs right away instead of waiting for the next
+# CATCHUP_INTERVAL_SECONDS tick -- see bot/catchup.py.
+CONNECTIVITY_CHECK_INTERVAL_SECONDS = int(os.environ.get("CONNECTIVITY_CHECK_INTERVAL_SECONDS", "30"))
 
-    @property
-    def tz(self) -> tzinfo:
-        """The configured zone, else the server's. Always a real, DST-aware zone:
-        `datetime.astimezone().tzinfo` would be a fixed offset and put winter
-        photos an hour off after a clock change."""
-        return ZoneInfo(self.timezone_name) if self.timezone_name else system_zone()
-
-    @property
-    def effective_reviewer(self) -> str:
-        return self.reviewer_user_id or self.zeke_user_id
-
-    @property
-    def effective_test_channel(self) -> str:
-        return self.test_channel_id or self.channel_id
-
-    def emoji_for(self, kind) -> str:
-        return getattr(self.emojis, str(getattr(kind, "value", kind)))
-
-    def managed_emojis(self) -> list:
-        """Every reaction name the bot may have placed on a photo."""
-        e = self.emojis
-        names = [e.snipe, e.snope, e.unidentified, e.likely_snipe,
-                 e.not_a_snipe, e.incorrect_snipe, e.special, *e.legacy]
-        return list(dict.fromkeys(names))
-
-    def require_app_token(self) -> str:
-        if not self.app_token:
-            raise ConfigError("SLACK_APP_TOKEN is required to run the Slack bot (Socket Mode).")
-        return self.app_token
-
-    def with_(self, **changes) -> "Config":
-        return replace(self, **changes)
-
-
-def _csv(value: Optional[str], default: tuple) -> tuple:
-    if not value:
-        return default
-    items = tuple(v.strip().lower() for v in value.split(",") if v.strip())
-    return items or default
-
-
-def _bool(value: Optional[str], default: bool) -> bool:
-    if value is None or value == "":
-        return default
-    return value.strip().lower() in ("1", "true", "yes", "on")
-
-
-def load_config(environ: Optional[Mapping[str, str]] = None, *, load_dotenv_file: bool = True) -> Config:
-    """Build a Config from the environment. Raises ConfigError listing every
-    missing required variable at once, rather than one KeyError at a time."""
-    if environ is None:
-        if load_dotenv_file:
-            from dotenv import load_dotenv
-            load_dotenv()
-        environ = os.environ
-
-    missing = [k for k in ("SLACK_BOT_TOKEN", "SNIPES_CHANNEL_ID", "ZEKE_USER_ID") if not environ.get(k)]
-    if missing:
-        raise ConfigError("Missing required environment variable(s): " + ", ".join(missing))
-
-    defaults = Config(bot_token="", channel_id="", zeke_user_id="")
-    try:
-        season = date.fromisoformat(environ.get("SEASON_START_DATE") or defaults.season_start.isoformat())
-    except ValueError as exc:
-        raise ConfigError(f"SEASON_START_DATE must be YYYY-MM-DD: {exc}") from exc
-
-    return Config(
-        bot_token=environ["SLACK_BOT_TOKEN"],
-        app_token=environ.get("SLACK_APP_TOKEN") or None,
-        channel_id=environ["SNIPES_CHANNEL_ID"],
-        zeke_user_id=environ["ZEKE_USER_ID"],
-        reviewer_user_id=environ.get("REVIEWER_USER_ID") or "",
-        test_channel_id=environ.get("TEST_CHANNEL_ID") or "",
-        data_dir=Path(environ.get("SNIPESBOT_DATA_DIR") or "data").expanduser().resolve(),
-        webapp_host=environ.get("WEBAPP_HOST") or defaults.webapp_host,
-        webapp_port=int(environ.get("WEBAPP_PORT") or defaults.webapp_port),
-        webapp_password=environ.get("WEBAPP_PASSWORD") or "",
-        snipe_keywords=_csv(environ.get("SNIPE_KEYWORDS"), defaults.snipe_keywords),
-        snope_keywords=_csv(environ.get("SNOPE_KEYWORDS"), defaults.snope_keywords),
-        notable_min_other_stars=int(environ.get("NOTABLE_MIN_OTHER_STARS") or defaults.notable_min_other_stars),
-        context_window=int(environ.get("CONTEXT_WINDOW") or defaults.context_window),
-        review_notify_delay_seconds=int(environ.get("CONTEXT_CAPTURE_DELAY_SECONDS") or defaults.review_notify_delay_seconds),
-        season_start=season,
-        retention_days=int(environ.get("SLACK_MESSAGE_RETENTION_DAYS") or defaults.retention_days),
-        catchup_interval_seconds=int(environ.get("CATCHUP_INTERVAL_SECONDS") or defaults.catchup_interval_seconds),
-        connectivity_interval_seconds=int(
-            environ.get("CONNECTIVITY_CHECK_INTERVAL_SECONDS") or defaults.connectivity_interval_seconds
-        ),
-        purge_files_on_delete=_bool(environ.get("PURGE_FILES_ON_DELETE"), True),
-        timezone_name=environ.get("TIMEZONE") or "",
-    )
+# --- Detector test battery (/test, /cleartest, scripts/test_detector.py) ---
+# No target user id needed -- the "sniped" party in every synthetic test
+# case is always the bot itself (see bot/testing.py), so a test run can
+# never touch a real human's leaderboard ranking, whether or not /cleartest
+# gets run promptly afterward.
+TEST_MESSAGES_JSON = os.path.join(DATA_DIR, "test_messages.json")

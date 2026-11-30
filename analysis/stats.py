@@ -1,191 +1,293 @@
 """
-Leaderboard and statistics.
+Leaderboard and statistics for SnipesBot.
 
-Only confirmed SNIPE entries are events. A snipe of someone on the do-not-snipe
-list still counts as a snipe (streaks, activity, the Live Log) but earns neither
-the sniper nor the target anything: that (sniper, victim) pair is left out of every
-matrix and the leaderboard. In a group snipe the other victims still score.
-Scoring is layered:
+Confirmed green snipes are the only events that count as landed/sniped.
+Scoring is built in layers:
 
-  1. coded matrix   what the bot/humans classified (from entries)
-  2. manual matrix  hand corrections per sniper->victim cell (can be negative)
-  3. true matrix    coded + manual, cell by cell; Snipes/Sniped come from this
-  4. score          Snipes - Sniped + a separate per-person adjustment
+  1. "Coded" matrix (snipe_matrix()) -- purely what the bot classified from
+     snipes.json. Never edited by hand.
+  2. "Manual" matrix (storage/json_store.py's manual_matrix.json) -- Zeke's
+     own corrections/additions on top of that, cell by cell. Can be
+     negative (the bot over-counted something) or positive (the bot never
+     saw it at all).
+  3. "True" matrix (true_matrix()) -- the cell-wise sum of the two. This is
+     what Snipes/Sniped actually come from for scoring.
+  4. leaderboard()'s Score = True's Snipes - Sniped + a separate, per-person
+     manual Adjustment (adjustments.json).
 
-`Stats` takes one snapshot of the data and answers everything from it, so a
-page that needs eight statistics reads the database once, not eight times.
+A red "incorrect_snipe" reaction is not a snipe and does not affect the
+Snipes/Sniped counts; it no longer applies an automatic penalty either --
+if it should cost someone points, that's now done via a manual adjustment.
 """
-from __future__ import annotations
-
 from collections import defaultdict
 from datetime import datetime
-from typing import Optional
 
-from ..env import Env
-from ..models import Entry, Kind
+import config
+from storage import json_store, user_names
 
-TIME_BUCKETS = (("morning", 5, 12), ("afternoon", 12, 17), ("evening", 17, 21))  # else "night"
-DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-
-
-def time_bucket(hour: int) -> str:
-    for name, start, end in TIME_BUCKETS:
-        if start <= hour < end:
-            return name
-    return "night"
+TIME_BUCKETS = [
+    (5, 12, "morning"),
+    (12, 17, "afternoon"),
+    (17, 21, "evening"),
+    (21, 29, "late-night"),  # wraps past midnight up to 5am
+]
 
 
-class Stats:
-    def __init__(self, env: Env, now: Optional[datetime] = None):
-        self.env = env
-        self.tz = env.cfg.tz
-        self.now = now or datetime.now(self.tz)
-        active = env.store.entries.all_active()
-        self.snipes = [e for e in active if e.kind is Kind.SNIPE]
-        self.pending_count = sum(1 for e in active if e.needs_review)
-        self.dns = frozenset(env.store.dns.list())
-        # (snipe, the victims that actually score): do-not-snipe victims are dropped
-        self.scored = [(s, tuple(v for v in s.sniped if v not in self.dns)) for s in self.snipes]
-        self.manual = env.store.scoring.matrix()
-        self.adjustments = env.store.scoring.adjustments()
+def _confirmed_snipes():
+    return [
+        s for s in json_store.load_snipes()
+        if s.get("kind") == "snipe" and not s.get("ignored")
+    ]
 
-    # -- matrices ------------------------------------------------------------
-    def coded_matrix(self) -> dict:
-        cells = defaultdict(lambda: defaultdict(int))
-        users = set()
-        for s, victims in self.scored:
-            if victims:
-                users.add(s.sniper)
-            for victim in victims:
-                cells[s.sniper][victim] += 1
-                users.add(victim)
-        return self._matrix(users, {s: dict(v) for s, v in cells.items()})
 
-    def true_matrix(self) -> dict:
-        coded = self.coded_matrix()
-        manual_users = set(self.manual) | {v for row in self.manual.values() for v in row}
-        users = set(coded["users"]) | manual_users
-        cells: dict = {}
-        for sniper in users:
-            for victim in users:
-                if sniper == victim:
-                    continue
-                count = coded["cells"].get(sniper, {}).get(victim, 0) + self.manual.get(sniper, {}).get(victim, 0)
-                if count:
-                    cells.setdefault(sniper, {})[victim] = count
-        return self._matrix(users, cells)
+def _incorrect_snipes():
+    return [
+        s for s in json_store.load_snipes()
+        if s.get("kind") == "incorrect_snipe" and not s.get("ignored")
+    ]
 
-    @staticmethod
-    def _matrix(users: set, cells: dict) -> dict:
-        rows, cols = defaultdict(int), defaultdict(int)
-        for sniper, row in cells.items():
-            for victim, n in row.items():
-                rows[sniper] += n
-                cols[victim] += n
-        return {"users": sorted(users), "cells": cells, "row_totals": dict(rows), "col_totals": dict(cols)}
 
-    def manual_totals(self) -> tuple:
-        rows = {s: sum(r.values()) for s, r in self.manual.items()}
-        cols: dict = defaultdict(int)
-        for row in self.manual.values():
-            for victim, n in row.items():
-                cols[victim] += n
-        return rows, dict(cols)
+def snipe_matrix():
+    """The "coded" sniper x victim count matrix -- purely what the bot
+    itself classified, built directly from confirmed snipes.json entries.
+    One increment per (sniper, victim) pair, so a group snipe with N
+    victims adds one count to N different cells in the sniper's row. Never
+    edited by hand -- see true_matrix() for the version that layers Zeke's
+    manual corrections on top, which is what leaderboard() actually scores
+    from. Returns:
 
-    # -- leaderboard ---------------------------------------------------------
-    def leaderboard(self) -> list:
-        """Competition ("1224") ranking: ties share a rank and the next rank skips."""
-        m = self.true_matrix()
-        users = set(m["row_totals"]) | set(m["col_totals"]) | set(self.adjustments)
-        rows = []
-        for u in users:
-            snipes, sniped = m["row_totals"].get(u, 0), m["col_totals"].get(u, 0)
-            adj = self.adjustments.get(u, 0) or 0
-            rows.append({"user": u, "snipes": snipes, "sniped": sniped, "adjustment": adj,
-                         "score": snipes - sniped + adj})
-        rows.sort(key=lambda r: (-r["score"], -r["snipes"], r["user"]))
-        rank, prev = 0, None
-        for i, r in enumerate(rows):
-            if r["score"] != prev:
-                rank, prev = i + 1, r["score"]
-            r["rank"] = rank
-        return rows
+        {
+          "users": [...every user who appears as a sniper or a victim...],
+          "cells": {sniper: {victim: count}},
+          "row_totals": {sniper: total times they sniped anyone},
+          "col_totals": {victim: total times they were sniped},
+        }
+    """
+    cells = defaultdict(lambda: defaultdict(int))
+    row_totals = defaultdict(int)
+    col_totals = defaultdict(int)
+    users = set()
 
-    # -- other stats -----------------------------------------------------------
-    def rivalries(self, top_n: int = 5) -> list:
-        pairs: dict = defaultdict(int)
-        for s, victims in self.scored:
-            for target in victims:
-                pairs[tuple(sorted((s.sniper, target)))] += 1
-        return sorted(pairs.items(), key=lambda kv: -kv[1])[:top_n]
+    for s in _confirmed_snipes():
+        sniper = s["sniper"]
+        users.add(sniper)
+        for victim in s.get("sniped", []):
+            cells[sniper][victim] += 1
+            row_totals[sniper] += 1
+            col_totals[victim] += 1
+            users.add(victim)
 
-    def streaks(self) -> dict:
-        days: dict = defaultdict(set)
-        for s in self.snipes:
-            days[s.sniper].add(s.local_time(self.tz).date())
-        out = {}
-        for user, ds in days.items():
-            ordered = sorted(ds)
-            best = cur = 1
-            for prev, nxt in zip(ordered, ordered[1:]):
-                cur = cur + 1 if (nxt - prev).days == 1 else 1
+    return {
+        "users": sorted(users),
+        "cells": {s: dict(v) for s, v in cells.items()},
+        "row_totals": dict(row_totals),
+        "col_totals": dict(col_totals),
+    }
+
+
+def true_matrix():
+    """The "true" sniper x victim matrix that scoring is actually based on:
+    the bot's own coded matrix (snipe_matrix(), above) plus whatever Zeke
+    has manually layered on top of it (storage/json_store.py's
+    manual_matrix.json) -- cell-wise sum of the two. A manual cell can be
+    negative (correcting something the bot over-counted) as well as
+    positive (logging a snipe the bot never saw). Same shape as
+    snipe_matrix()."""
+    coded = snipe_matrix()
+    manual = json_store.get_manual_matrix()
+
+    manual_users = set(manual) | {victim for row in manual.values() for victim in row}
+    users = set(coded["users"]) | manual_users
+
+    cells = defaultdict(lambda: defaultdict(int))
+    row_totals, col_totals = defaultdict(int), defaultdict(int)
+
+    for sniper in users:
+        for victim in users:
+            if sniper == victim:
+                continue
+            count = coded["cells"].get(sniper, {}).get(victim, 0) + manual.get(sniper, {}).get(victim, 0)
+            if count:
+                cells[sniper][victim] = count
+                row_totals[sniper] += count
+                col_totals[victim] += count
+
+    return {
+        "users": sorted(users),
+        "cells": {s: dict(v) for s, v in cells.items()},
+        "row_totals": dict(row_totals),
+        "col_totals": dict(col_totals),
+    }
+
+
+def leaderboard():
+    """Snipes - Sniped + a manual Adjustment (see storage/json_store.py's
+    adjustments.json), per user. Snipes/Sniped are the row/column totals
+    from true_matrix() -- i.e. the bot's coded matrix plus whatever Zeke has
+    manually corrected or added on top of it -- and the adjustment is a
+    further, independent per-person nudge on top of that.
+
+    Rank is competition ("1224") style: ties share a rank, and the rank
+    after a tie skips ahead by however many people were tied, e.g. two
+    people tied for 3rd are both rank 3, and whoever's next is rank 5."""
+    matrix = true_matrix()
+    row_totals, col_totals = matrix["row_totals"], matrix["col_totals"]
+    adjustments = json_store.get_adjustments()
+
+    users = set(row_totals) | set(col_totals) | set(adjustments)
+    rows = []
+    for u in users:
+        snipes = row_totals.get(u, 0)
+        sniped = col_totals.get(u, 0)
+        adjustment = adjustments.get(u, 0) or 0
+        rows.append({
+            "user": u,
+            "snipes": snipes,
+            "sniped": sniped,
+            "adjustment": adjustment,
+            "score": snipes - sniped + adjustment,
+        })
+
+    rows.sort(key=lambda r: (-r["score"], -r["snipes"], r["user"]))
+
+    rank, prev_score = 0, None
+    for i, r in enumerate(rows):
+        if r["score"] != prev_score:
+            rank = i + 1
+            prev_score = r["score"]
+        r["rank"] = rank
+
+    return rows
+
+
+def rivalries(top_n=5):
+    pair_counts = defaultdict(int)
+    for s in _confirmed_snipes():
+        for target in s.get("sniped", []):
+            pair = tuple(sorted([s["sniper"], target]))
+            pair_counts[pair] += 1
+    ranked = sorted(pair_counts.items(), key=lambda kv: -kv[1])
+    return ranked[:top_n]
+
+
+def sniping_streaks():
+    days_by_user = defaultdict(set)
+    for s in _confirmed_snipes():
+        day = datetime.fromisoformat(s["date_time"]).date()
+        days_by_user[s["sniper"]].add(day)
+
+    streaks = {}
+    for user, days in days_by_user.items():
+        sorted_days = sorted(days)
+        best = cur = 1
+        for i in range(1, len(sorted_days)):
+            if (sorted_days[i] - sorted_days[i - 1]).days == 1:
+                cur += 1
                 best = max(best, cur)
-            out[user] = best
-        return dict(sorted(out.items(), key=lambda kv: -kv[1]))
-
-    def untouchable(self) -> dict:
-        last: dict = {}
-        for s, victims in self.scored:
-            for target in victims:
-                last[target] = max(last.get(target, s.posted_at), s.posted_at)
-        now = self.now.timestamp()
-        return dict(sorted(((u, int((now - t) // 86400)) for u, t in last.items()), key=lambda kv: -kv[1]))
-
-    def retaliation_speed(self, window_hours: float = 48) -> dict:
-        events = sorted(self.scored, key=lambda sv: sv[0].posted_at)
-        deltas: dict = defaultdict(list)
-        for i, (s, victims) in enumerate(events):
-            for victim in victims:
-                for later, later_victims in events[i + 1:]:
-                    hours = (later.posted_at - s.posted_at) / 3600
-                    if hours > window_hours:
-                        break
-                    if later.sniper == victim and s.sniper in later_victims:
-                        deltas[victim].append(hours)
-                        break
-        return {u: sum(h) / len(h) for u, h in deltas.items() if h}
-
-    def peak_windows(self) -> tuple:
-        by_day, by_bucket = defaultdict(int), defaultdict(int)
-        for s in self.snipes:
-            t = s.local_time(self.tz)
-            by_day[DAYS[t.weekday()]] += 1
-            by_bucket[time_bucket(t.hour)] += 1
-        return dict(by_day), dict(by_bucket)
-
-    def no_points_snipes(self) -> list:
-        """Snipes that hit someone on the do-not-snipe list: [(snipe, those victims)], newest first."""
-        hits = [(s, tuple(v for v in s.sniped if v in self.dns)) for s in self.snipes]
-        return sorted(((s, v) for s, v in hits if v), key=lambda sv: -sv[0].posted_at)
-
-    def notable_ratio(self, minimum: int = 3) -> dict:
-        total, notable = defaultdict(int), defaultdict(int)
-        for s in self.snipes:
-            total[s.sniper] += 1
-            notable[s.sniper] += int(s.notable)
-        ratios = {u: notable[u] / total[u] for u in total if total[u] >= minimum}
-        return dict(sorted(ratios.items(), key=lambda kv: -kv[1]))
-
-    def group_snipe_frequency(self) -> tuple:
-        as_sniper, as_victim = defaultdict(int), defaultdict(int)
-        for s in self.snipes:
-            if s.group_snipe:
-                as_sniper[s.sniper] += 1
-                for v in s.sniped:
-                    as_victim[v] += 1
-        rank = lambda d: dict(sorted(d.items(), key=lambda kv: -kv[1]))  # noqa: E731
-        return rank(as_sniper), rank(as_victim)
+            else:
+                cur = 1
+        streaks[user] = best if sorted_days else 0
+    return dict(sorted(streaks.items(), key=lambda kv: -kv[1]))
 
 
-def day_name(entry: Entry, tz) -> str:
-    return DAYS[entry.local_time(tz).weekday()]
+def untouchable_award():
+    last_sniped = {}
+    for s in _confirmed_snipes():
+        dt = datetime.fromisoformat(s["date_time"])
+        for target in s.get("sniped", []):
+            if target not in last_sniped or dt > last_sniped[target]:
+                last_sniped[target] = dt
+
+    now = datetime.utcnow()
+    safe_days = {u: (now - dt).days for u, dt in last_sniped.items()}
+    return dict(sorted(safe_days.items(), key=lambda kv: -kv[1]))
+
+
+def retaliation_speed(window_hours=48):
+    events = sorted(_confirmed_snipes(), key=lambda s: s["date_time"])
+    deltas = defaultdict(list)
+
+    for i, s in enumerate(events):
+        dt_i = datetime.fromisoformat(s["date_time"])
+        for victim in s.get("sniped", []):
+            for later in events[i + 1:]:
+                dt_later = datetime.fromisoformat(later["date_time"])
+                hours = (dt_later - dt_i).total_seconds() / 3600
+                if hours > window_hours:
+                    break
+                if later["sniper"] == victim and s["sniper"] in later.get("sniped", []):
+                    deltas[victim].append(hours)
+                    break
+
+    return {u: sum(hs) / len(hs) for u, hs in deltas.items() if hs}
+
+
+def peak_windows():
+    by_day = defaultdict(int)
+    by_bucket = defaultdict(int)
+    for s in _confirmed_snipes():
+        dt = datetime.fromisoformat(s["date_time"])
+        by_day[dt.strftime("%A")] += 1
+        hour = dt.hour
+        bucket = next(
+            (name for start, end, name in TIME_BUCKETS if start <= hour < end),
+            "late-night",
+        )
+        by_bucket[bucket] += 1
+    return dict(by_day), dict(by_bucket)
+
+
+def most_notable_ratio():
+    counts, notable_counts = defaultdict(int), defaultdict(int)
+    for s in _confirmed_snipes():
+        counts[s["sniper"]] += 1
+        if s.get("notable"):
+            notable_counts[s["sniper"]] += 1
+    ratios = {
+        u: notable_counts[u] / counts[u]
+        for u in counts if counts[u] >= 3
+    }
+    return dict(sorted(ratios.items(), key=lambda kv: -kv[1]))
+
+
+def group_snipe_frequency():
+    as_sniper, as_victim = defaultdict(int), defaultdict(int)
+    for s in _confirmed_snipes():
+        if not s.get("group_snipe"):
+            continue
+        as_sniper[s["sniper"]] += 1
+        for v in s.get("sniped", []):
+            as_victim[v] += 1
+    return (
+        dict(sorted(as_sniper.items(), key=lambda kv: -kv[1])),
+        dict(sorted(as_victim.items(), key=lambda kv: -kv[1])),
+    )
+
+
+def unidentified_queue_size():
+    return len(json_store.load_unidentified())
+
+
+def _named(value):
+    """Swaps raw Slack user IDs for "Name (ID)" display strings, for the
+    webapp's formatted Analysis tab. Accepts a single id, a list/tuple of
+    ids (e.g. a rivalry pair), or a dict keyed by id (e.g. streaks) --
+    whichever shape the caller already has."""
+    names = user_names.get_cached_names()
+    if isinstance(value, dict):
+        return {user_names.format_side_by_side(k, names): v for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [user_names.format_side_by_side(v, names) for v in value]
+    return user_names.format_side_by_side(value, names)
+
+
+if __name__ == "__main__":
+    print("Leaderboard:", leaderboard())
+    print("Rivalries:", rivalries())
+    print("Streaks:", sniping_streaks())
+    print("Untouchable:", untouchable_award())
+    print("Retaliation speed (hrs):", retaliation_speed())
+    print("Peak windows:", peak_windows())
+    print("Notable ratio:", most_notable_ratio())
+    print("Group snipe frequency (sniper, victim):", group_snipe_frequency())
+    print("Unidentified queue size:", unidentified_queue_size())
